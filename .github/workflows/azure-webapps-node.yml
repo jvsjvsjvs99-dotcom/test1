@@ -1,0 +1,92 @@
+# This workflow will build and push a node.js application to an Azure Web App when a commit is pushed to your default branch.
+#
+# This workflow assumes you have already created the target Azure App Service web app.
+# For instructions see https://docs.microsoft.com/en-us/azure/app-service/quickstart-nodejs?tabs=linux&pivots=development-environment-cli
+#
+# To configure this workflow:
+#
+# 1. Download the Publish Profile for your Azure Web App. You can download this file from the Overview page of your Web App in the Azure Portal.
+#    For more information: https://docs.microsoft.com/en-us/azure/app-service/deploy-github-actions?tabs=applevel#generate-deployment-credentials
+#
+# 2. Create a secret in your repository named AZURE_WEBAPP_PUBLISH_PROFILE, paste the publish profile contents as the value of the secret.
+#    For instructions on obtaining the publish profile see: https://docs.microsoft.com/azure/app-service/deploy-github-actions#configure-the-github-secret
+#
+# 3. Change the value for the AZURE_WEBAPP_NAME. Optionally, change the AZURE_WEBAPP_PACKAGE_PATH and NODE_VERSION environment variables below.
+#
+# For more information on GitHub Actions for Azure: https://github.com/Azure/Actions
+# For more information on the Azure Web Apps Deploy action: https://github.com/Azure/webapps-deploy
+# For more samples to get started with GitHub Action workflows to deploy to Azure: https://github.com/Azure/actions-workflow-samples
+
+Imports Microsoft.AspNetCore.Mvc
+Imports Microsoft.Graph
+Imports Microsoft.Identity.Client
+Imports OfficeOpenXml
+Imports System.IO
+Imports System.Management  ' For server WMI demo
+
+Public Class HomeController
+    Inherits Controller
+
+    Private ReadOnly _graphClient As GraphServiceClient
+    Private Const ClientId As String = "your-client-id"
+    Private Const TenantId As String = "your-tenant-id"
+    Private Const ClientSecret As String = "your-client-secret"
+    Private Const ExcelFilePath As String = "/SystemData.xlsx"  ' OneDrive path
+
+    Public Sub New()
+        Dim authProvider = GetAuthProvider().Result
+        _graphClient = New GraphServiceClient(authProvider)
+    End Sub
+
+    Public Function Index() As IActionResult
+        Return View()
+    End Function
+
+    <HttpPost>
+    Public Async Function CaptureData(<FromForm> model As DataModel) As Task(Of IActionResult)
+        ' Client data (limited)
+        Dim clientIP As String = HttpContext.Connection.RemoteIpAddress.ToString()
+        Dim hostname As String = System.Net.Dns.GetHostEntry(clientIP)?.HostName ?? "Unknown"
+        Dim serialNum As String = GetServerSerial()  ' Demo: server-only WMI[web:7]
+
+        ' Load/append to Excel on OneDrive[web:8]
+        Dim stream = Await DownloadExcel()
+        Using package As New ExcelPackage(stream)
+            Dim ws = package.Workbook.Worksheets.FirstOrDefault() ?? package.Workbook.Worksheets.Add("Data")
+            Dim lastRow = ws.Dimension?.End.Row + 1 ?? 1
+            ws.Cells(lastRow, 1).Value = DateTime.Now
+            ws.Cells(lastRow, 2).Value = hostname
+            ws.Cells(lastRow, 3).Value = serialNum
+            ws.Cells(lastRow, 4).Value = model.UserName  ' From form
+            stream = New MemoryStream()
+            package.SaveAs(stream)
+            stream.Position = 0
+        End Using
+        Await UploadExcel(stream)
+
+        ViewBag.Message = "Data captured: " & hostname & ", Serial: " & serialNum
+        Return View("Index")
+    End Function
+
+    Private Async Function GetAuthProvider() As Task(Of IAuthenticationProvider)
+        Dim app = ConfidentialClientApplicationBuilder.Create(ClientId).
+            WithClientSecret(ClientSecret).
+            WithAuthority(New Uri("https://login.microsoftonline.com/" & TenantId)).
+            Build()
+        Dim result = Await app.AcquireTokenForClient(New String() {"https://graph.microsoft.com/.default"}).ExecuteAsync()
+        Return New DelegateAuthenticationProvider(Async (request) =>
+            request.Headers.Authorization = New System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", result.AccessToken),
+            CancellationToken.None)
+    End Function
+
+    Private Function GetServerSerial() As String  ' WMI example[web:7]
+        Dim searcher = New ManagementObjectSearcher("SELECT SerialNumber FROM Win32_BaseBoard")
+        For Each obj As ManagementObject In searcher.Get()
+            Return obj("SerialNumber")?.ToString() ?? "N/A"
+        Next
+        Return "N/A"
+    End Function
+
+    ' Implement DownloadExcel/UploadExcel using Graph API (Drives/{driveId}/items/{itemId}/content)[web:14]
+    ' Full Graph calls omitted for brevity; see docs.microsoft.com/graph/api/driveitem-put-content
+End Class
